@@ -82,11 +82,13 @@ class LanTransport(
                     frame = pendingVideo.getAndSet(null)
                 }
                 if (frame == null) {
+                    var interrupted = false
                     synchronized(wakeLock) {
                         if (highQueue.isEmpty() && pendingVideo.get() == null && alive.get()) {
-                            try { wakeLock.wait(250) } catch (_: InterruptedException) { break }
+                            try { wakeLock.wait(250) } catch (_: InterruptedException) { interrupted = true }
                         }
                     }
+                    if (interrupted) break
                     continue
                 }
                 try {

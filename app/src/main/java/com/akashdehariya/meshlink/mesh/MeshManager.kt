@@ -177,7 +177,7 @@ class MeshManager private constructor(private val appContext: Context) {
     @Volatile private var heartbeatStarted = false
     @Volatile private var telemetryRunning = false
 
-    private val audioEngine = AudioCallEngine(
+    private val audioEngine: AudioCallEngine = AudioCallEngine(
         context = appContext,
         onAudioChunk = { pcm ->
             val cs = _callState.value
@@ -271,11 +271,13 @@ class MeshManager private constructor(private val appContext: Context) {
             while (true) {
                 var jpeg = pendingVideoDecode.getAndSet(null)
                 if (jpeg == null) {
+                    var interrupted = false
                     synchronized(videoDecodeLock) {
                         if (pendingVideoDecode.get() == null) {
-                            try { videoDecodeLock.wait(500) } catch (_: InterruptedException) { break }
+                            try { videoDecodeLock.wait(500) } catch (_: InterruptedException) { interrupted = true }
                         }
                     }
+                    if (interrupted) break
                     continue
                 }
                 try {
@@ -296,11 +298,13 @@ class MeshManager private constructor(private val appContext: Context) {
             while (true) {
                 val item = pendingVideoSend.getAndSet(null)
                 if (item == null) {
+                    var interrupted = false
                     synchronized(videoSendLock) {
                         if (pendingVideoSend.get() == null) {
-                            try { videoSendLock.wait(500) } catch (_: InterruptedException) { break }
+                            try { videoSendLock.wait(500) } catch (_: InterruptedException) { interrupted = true }
                         }
                     }
+                    if (interrupted) break
                     continue
                 }
                 try {
