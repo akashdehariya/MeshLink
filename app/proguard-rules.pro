@@ -1,0 +1,3 @@
+-keepattributes *Annotation*
+-keep class com.akashdehariya.meshlink.model.** { *; }
+-dontwarn com.google.android.gms.**

@@ -1,0 +1,73 @@
+name: Build MeshLink Android APK
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ "v*" ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle 8.11.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Run unit tests
+        run: gradle testDebugUnitTest --no-daemon --stacktrace
+
+      - name: Build Debug & Release APKs
+        run: gradle assembleDebug assembleRelease --no-daemon --stacktrace
+
+      - name: Rename APK files
+        run: |
+          mkdir -p dist
+          cp app/build/outputs/apk/debug/app-debug.apk dist/MeshLink-v1.0.0-debug.apk
+          cp app/build/outputs/apk/release/app-release.apk dist/MeshLink-v1.0.0-release.apk
+          ls -lh dist/
+
+      - name: Upload APK Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: MeshLink-APK
+          path: dist/*.apk
+          retention-days: 90
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.0
+          name: "MeshLink v1.0.0 — Offline Mesh Messenger APK"
+          body: |
+            ## MeshLink v1.0.0
+            Offline **Bluetooth + BLE + WiFi Direct + WiFi LAN** Multi-Hop Mesh Messenger, Audio/Video Caller & Media Sharing Android App.
+
+            **Developer:** [Akash Dehariya](https://akashdehariya.github.io/Akash-Dehariya/)
+            **License:** MIT
+
+            ### Install
+            Download **`MeshLink-v1.0.0-release.apk`** below and install it on two or more Android phones (Android 7.0+).
+            No internet, no SIM card, no account required!
+          files: |
+            dist/MeshLink-v1.0.0-debug.apk
+            dist/MeshLink-v1.0.0-release.apk
+          draft: false
+          prerelease: false

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">MeshLink</string>
+    <string name="developer_name">Akash Dehariya</string>
+    <string name="developer_url">https://akashdehariya.github.io/Akash-Dehariya/</string>
+    <string name="github_repo_url">https://github.com/akashdehariya/MeshLink</string>
+</resources>
