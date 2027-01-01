@@ -20,9 +20,16 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.Chat
 import androidx.compose.material.icons.rounded.Hub
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.WifiTethering
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
@@ -31,6 +38,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -81,6 +89,9 @@ fun MeshAppRoot(
     val callState by manager.callState.collectAsState()
     val localFrame by manager.localVideoFrame.collectAsState()
     val remoteFrame by manager.remoteVideoFrame.collectAsState()
+    val updateInfo by manager.updateInfo.collectAsState()
+    val updateProgress by manager.updateProgress.collectAsState()
+    val updateDismissed by manager.updateDismissed.collectAsState()
 
     val hi = settings.lang == "hi"
     var tab by remember { mutableIntStateOf(0) }
@@ -138,8 +149,12 @@ fun MeshAppRoot(
                             }
                         }
 
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            IconButton(onClick = { manager.forceRescan() }, modifier = Modifier.size(34.dp)) {
+                                Icon(Icons.Rounded.Refresh, contentDescription = "Fast Scan", tint = Emerald, modifier = Modifier.size(20.dp))
+                            }
                             StatusPill("${peers.size}", Emerald)
+                            Spacer(Modifier.width(2.dp))
                             Surface(
                                 color = Danger.copy(alpha = 0.24f),
                                 shape = RoundedCornerShape(10.dp),
@@ -235,6 +250,62 @@ fun MeshAppRoot(
                 state = callState,
                 localFrame = localFrame,
                 remoteFrame = remoteFrame
+            )
+        }
+
+        // In-App Auto-Update Dialog (GitHub Releases)
+        val pendingUpdate = updateInfo
+        if (pendingUpdate != null && !updateDismissed) {
+            AlertDialog(
+                onDismissRequest = { if (updateProgress == null) manager.dismissUpdateDialog() },
+                containerColor = BgSurface,
+                icon = { Icon(Icons.Rounded.SystemUpdate, null, tint = Emerald) },
+                title = {
+                    Text(
+                        if (hi) "नया अपडेट उपलब्ध: ${pendingUpdate.tagName}" else "Update Available: ${pendingUpdate.tagName}",
+                        color = TextPrimary,
+                        fontWeight = FontWeight.Bold
+                    )
+                },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            if (hi) "नए फ़ीचर्स और तेज़ कनेक्शन के लिए MeshLink को तुरंत अपडेट करें।"
+                            else "A newer version of MeshLink is ready to download and install.",
+                            color = TextMuted,
+                            fontSize = 13.sp
+                        )
+                        if (updateProgress != null) {
+                            LinearProgressIndicator(
+                                progress = { (updateProgress ?: 0) / 100f },
+                                color = Emerald,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Text(
+                                "${if (hi) "डाउनलोड हो रहा है" else "Downloading"}… ${updateProgress}%",
+                                color = Emerald,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        enabled = updateProgress == null,
+                        onClick = { manager.downloadAndInstallUpdate() },
+                        colors = ButtonDefaults.buttonColors(containerColor = Emerald, contentColor = Color(0xFF04130F))
+                    ) {
+                        Text(if (hi) "अपडेट करें" else "Update Now", fontWeight = FontWeight.Bold)
+                    }
+                },
+                dismissButton = {
+                    if (updateProgress == null) {
+                        TextButton(onClick = { manager.dismissUpdateDialog() }) {
+                            Text(if (hi) "बाद में" else "Later", color = TextMuted)
+                        }
+                    }
+                }
             )
         }
     }

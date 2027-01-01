@@ -32,6 +32,8 @@ import com.akashdehariya.meshlink.model.MeshStats
 import com.akashdehariya.meshlink.model.PacketKind
 import com.akashdehariya.meshlink.model.PulseEvent
 import com.akashdehariya.meshlink.model.TransportType
+import com.akashdehariya.meshlink.update.AppUpdater
+import com.akashdehariya.meshlink.update.UpdateInfo
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -116,6 +118,18 @@ class MeshManager private constructor(private val appContext: Context) {
     private val _isRadioRunning = MutableStateFlow(false)
     val isRadioRunning: StateFlow<Boolean> = _isRadioRunning.asStateFlow()
 
+    private val _updateInfo = MutableStateFlow<UpdateInfo?>(null)
+    val updateInfo: StateFlow<UpdateInfo?> = _updateInfo.asStateFlow()
+
+    private val _updateChecking = MutableStateFlow(false)
+    val updateChecking: StateFlow<Boolean> = _updateChecking.asStateFlow()
+
+    private val _updateProgress = MutableStateFlow<Int?>(null)
+    val updateProgress: StateFlow<Int?> = _updateProgress.asStateFlow()
+
+    private val _updateDismissed = MutableStateFlow(false)
+    val updateDismissed: StateFlow<Boolean> = _updateDismissed.asStateFlow()
+
     private val audioEngine = AudioCallEngine(appContext) { pcm ->
         val cs = _callState.value
         if (cs.phase == CallPhase.CONNECTED && cs.peerId.isNotBlank()) {
@@ -180,8 +194,8 @@ class MeshManager private constructor(private val appContext: Context) {
     fun startRadios() {
         val s = _settings.value
         _isRadioRunning.value = true
-        if (s.nearbyEnabled) nearbyTransport.start(s.name)
-        if (s.lanEnabled) lanTransport.start(s.name)
+        if (s.nearbyEnabled) nearbyTransport.start(s.name, s.nodeId)
+        if (s.lanEnabled) lanTransport.start(s.name, s.nodeId)
         startMeshService()
 
         if (!heartbeatStarted) {
@@ -202,6 +216,57 @@ class MeshManager private constructor(private val appContext: Context) {
                     }
                     if (changed) publishPeers()
                 }
+            }
+        }
+    }
+
+    fun forceRescan() {
+        val s = _settings.value
+        if (!_isRadioRunning.value) {
+            startRadios()
+            return
+        }
+        if (s.nearbyEnabled) nearbyTransport.forceRescan()
+        if (s.lanEnabled) lanTransport.forceRescan()
+        broadcastHello()
+        emitToast(if (s.lang == "hi") "फ़ास्ट स्कैन चालू…" else "Fast scanning nearby devices…")
+    }
+
+    fun checkForUpdates(manual: Boolean = false) {
+        if (_updateChecking.value) return
+        _updateChecking.value = true
+        scope.launch {
+            val found = AppUpdater.checkForUpdate()
+            _updateChecking.value = false
+            if (found != null) {
+                _updateDismissed.value = false
+                _updateInfo.value = found
+                if (manual) emitToast("New update ${found.tagName} available!")
+            } else if (manual) {
+                val hi = _settings.value.lang == "hi"
+                emitToast(if (hi) "आप लेटेस्ट वर्ज़न पर हैं! ✓" else "You're on the latest version! ✓")
+            }
+        }
+    }
+
+    fun dismissUpdateDialog() {
+        _updateDismissed.value = true
+    }
+
+    fun downloadAndInstallUpdate() {
+        val info = _updateInfo.value ?: return
+        if (_updateProgress.value != null) return
+        _updateProgress.value = 0
+        scope.launch {
+            val file = AppUpdater.downloadApk(appContext, info) { pct ->
+                _updateProgress.value = pct
+            }
+            _updateProgress.value = null
+            if (file != null) {
+                emitToast("Opening installer…")
+                AppUpdater.installApk(appContext, file)
+            } else {
+                emitToast("Download failed — check internet connection")
             }
         }
     }
@@ -238,11 +303,11 @@ class MeshManager private constructor(private val appContext: Context) {
         prefsStore.save(newSettings)
         videoEngine.setLowBitrate(newSettings.lowBitrateVideo)
         if (prev.nearbyEnabled != newSettings.nearbyEnabled && _isRadioRunning.value) {
-            if (newSettings.nearbyEnabled) nearbyTransport.start(newSettings.name)
+            if (newSettings.nearbyEnabled) nearbyTransport.start(newSettings.name, newSettings.nodeId)
             else nearbyTransport.stop()
         }
         if (prev.lanEnabled != newSettings.lanEnabled && _isRadioRunning.value) {
-            if (newSettings.lanEnabled) lanTransport.start(newSettings.name)
+            if (newSettings.lanEnabled) lanTransport.start(newSettings.name, newSettings.nodeId)
             else lanTransport.stop()
         }
         broadcastHello()

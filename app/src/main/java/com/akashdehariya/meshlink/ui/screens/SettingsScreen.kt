@@ -32,6 +32,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -44,6 +45,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.akashdehariya.meshlink.BuildConfig
 import com.akashdehariya.meshlink.data.PrefsStore
 import com.akashdehariya.meshlink.mesh.MeshManager
 import com.akashdehariya.meshlink.model.AppSettings
@@ -64,6 +66,7 @@ fun SettingsScreen(
     val hi = settings.lang == "hi"
     val context = LocalContext.current
     var nameDraft by remember(settings.name) { mutableStateOf(settings.name) }
+    val updateChecking by manager.updateChecking.collectAsState()
 
     Column(
         modifier = Modifier
@@ -212,6 +215,19 @@ fun SettingsScreen(
                     else "🔒 Direct chats are encrypted with ECDH P-256 + AES-256-GCM.",
                     color = Emerald, fontSize = 12.sp
                 )
+                Button(
+                    onClick = { manager.checkForUpdates(manual = true) },
+                    enabled = !updateChecking,
+                    colors = ButtonDefaults.buttonColors(containerColor = Cyan.copy(alpha = 0.18f), contentColor = Cyan),
+                    border = BorderStroke(1.dp, Cyan.copy(alpha = 0.45f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        if (updateChecking) (if (hi) "चेक हो रहा है…" else "Checking…")
+                        else "${if (hi) "अपडेट चेक करें" else "Check for Updates"} (v${BuildConfig.VERSION_NAME})",
+                        fontWeight = FontWeight.Bold
+                    )
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(
                         onClick = {

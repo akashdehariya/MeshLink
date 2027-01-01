@@ -1,6 +1,8 @@
 package com.akashdehariya.meshlink.mesh
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import com.google.android.gms.nearby.Nearby
 import com.google.android.gms.nearby.connection.AdvertisingOptions
@@ -19,8 +21,10 @@ import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Real Bluetooth Classic + BLE + WiFi Direct multi-peer cluster transport
+ * Fast, glare-free Bluetooth Classic + BLE + WiFi Direct multi-peer cluster transport
  * powered by Google Nearby Connections (Strategy.P2P_CLUSTER).
+ * Uses deterministic tie-breaking so two phones discovering each other simultaneously
+ * connect immediately instead of colliding!
  */
 class NearbyTransport(
     private val context: Context,
@@ -30,22 +34,46 @@ class NearbyTransport(
     private val onStatusChange: (String) -> Unit
 ) {
     private val client: ConnectionsClient by lazy { Nearby.getConnectionsClient(context) }
+    private val handler = Handler(Looper.getMainLooper())
     private val connectedEndpoints = ConcurrentHashMap<String, String>()
+    private val pendingEndpoints = ConcurrentHashMap.newKeySet<String>()
     private val pendingFilePayloads = ConcurrentHashMap<Long, Payload>()
+    private var localTag: String = "MeshLink"
 
     @Volatile var isRunning = false
         private set
 
-    fun start(localEndpointName: String) {
-        if (isRunning) return
+    fun start(localEndpointName: String, localNodeId: String = localEndpointName) {
+        localTag = "ML|${localEndpointName.take(14)}|${localNodeId.takeLast(6)}"
+        if (isRunning) {
+            forceRescan()
+            return
+        }
         isRunning = true
-        onStatusChange("Starting BT/WiFi Direct…")
-        startAdvertising(localEndpointName)
+        onStatusChange("Scanning BT + WiFi Direct…")
+        startAdvertising()
         startDiscovery()
+    }
+
+    fun forceRescan() {
+        if (!isRunning) return
+        try {
+            client.stopDiscovery()
+            client.stopAdvertising()
+        } catch (_: Exception) {
+        }
+        onStatusChange("Fast Rescanning…")
+        handler.postDelayed({
+            if (isRunning) {
+                startAdvertising()
+                startDiscovery()
+            }
+        }, 250)
     }
 
     fun stop() {
         isRunning = false
+        handler.removeCallbacksAndMessages(null)
         try {
             client.stopAdvertising()
             client.stopDiscovery()
@@ -53,6 +81,7 @@ class NearbyTransport(
         } catch (_: Exception) {
         }
         connectedEndpoints.clear()
+        pendingEndpoints.clear()
         onStatusChange("Stopped")
     }
 
@@ -81,46 +110,79 @@ class NearbyTransport(
         }
     }
 
-    private fun startAdvertising(name: String) {
-        val opts = AdvertisingOptions.Builder().setStrategy(Strategy.P2P_CLUSTER).build()
-        client.startAdvertising(name, SERVICE_ID, lifecycleCallback, opts)
+    private fun startAdvertising() {
+        val opts = AdvertisingOptions.Builder()
+            .setStrategy(Strategy.P2P_CLUSTER)
+            .build()
+        client.startAdvertising(localTag, SERVICE_ID, lifecycleCallback, opts)
             .addOnSuccessListener {
                 onStatusChange("Active (BT + BLE + WiFi Direct)")
             }
             .addOnFailureListener { e ->
                 Log.w(TAG, "Advertising failed: ${e.message}")
-                onStatusChange("Adv error: ${e.localizedMessage ?: "check BT/Location"}")
+                onStatusChange("Check BT/Location (${e.localizedMessage ?: "retry"})")
+                handler.postDelayed({
+                    if (isRunning) startAdvertising()
+                }, 4000)
             }
     }
 
     private fun startDiscovery() {
-        val opts = DiscoveryOptions.Builder().setStrategy(Strategy.P2P_CLUSTER).build()
+        val opts = DiscoveryOptions.Builder()
+            .setStrategy(Strategy.P2P_CLUSTER)
+            .build()
         client.startDiscovery(SERVICE_ID, discoveryCallback, opts)
             .addOnFailureListener { e ->
                 Log.w(TAG, "Discovery failed: ${e.message}")
+                handler.postDelayed({
+                    if (isRunning) startDiscovery()
+                }, 4000)
+            }
+    }
+
+    private fun dialEndpoint(endpointId: String) {
+        if (!isRunning || connectedEndpoints.containsKey(endpointId) || !pendingEndpoints.add(endpointId)) {
+            return
+        }
+        client.requestConnection(localTag, endpointId, lifecycleCallback)
+            .addOnFailureListener { e ->
+                pendingEndpoints.remove(endpointId)
+                Log.d(TAG, "requestConnection skipped for $endpointId: ${e.message}")
             }
     }
 
     private val discoveryCallback = object : EndpointDiscoveryCallback() {
         override fun onEndpointFound(endpointId: String, info: DiscoveredEndpointInfo) {
-            if (connectedEndpoints.containsKey(endpointId)) return
-            client.requestConnection("MeshLink", endpointId, lifecycleCallback)
-                .addOnFailureListener { e ->
-                    Log.d(TAG, "requestConnection skipped for $endpointId: ${e.message}")
-                }
+            if (connectedEndpoints.containsKey(endpointId) || pendingEndpoints.contains(endpointId)) return
+
+            // Glare-free deterministic tie-breaking: higher tag connects immediately;
+            // lower tag waits 900ms as fallback if the other side hasn't initiated yet.
+            if (localTag >= info.endpointName) {
+                dialEndpoint(endpointId)
+            } else {
+                handler.postDelayed({
+                    if (!connectedEndpoints.containsKey(endpointId) && !pendingEndpoints.contains(endpointId)) {
+                        dialEndpoint(endpointId)
+                    }
+                }, 900)
+            }
         }
 
-        override fun onEndpointLost(endpointId: String) = Unit
+        override fun onEndpointLost(endpointId: String) {
+            pendingEndpoints.remove(endpointId)
+        }
     }
 
     private val lifecycleCallback = object : ConnectionLifecycleCallback() {
         override fun onConnectionInitiated(endpointId: String, info: ConnectionInfo) {
-            // Auto-accept nearby mesh cluster peers
+            pendingEndpoints.add(endpointId)
+            // Auto-accept immediately for zero-friction mesh formation
             client.acceptConnection(endpointId, payloadCallback)
             connectedEndpoints[endpointId] = info.endpointName
         }
 
         override fun onConnectionResult(endpointId: String, result: ConnectionResolution) {
+            pendingEndpoints.remove(endpointId)
             if (result.status.isSuccess) {
                 val epName = connectedEndpoints[endpointId] ?: endpointId
                 onEndpointConnected(endpointId, epName)
@@ -130,6 +192,7 @@ class NearbyTransport(
         }
 
         override fun onDisconnected(endpointId: String) {
+            pendingEndpoints.remove(endpointId)
             connectedEndpoints.remove(endpointId)
             onEndpointDisconnected(endpointId)
         }

@@ -30,6 +30,14 @@ jobs:
         with:
           gradle-version: "8.11.1"
 
+      - name: Read app version
+        id: ver
+        run: |
+          VER=$(grep -oP 'versionName\s*=\s*"\K[^"]+' app/build.gradle.kts | head -n1)
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VER" >> "$GITHUB_OUTPUT"
+          echo "Detected version: v$VER"
+
       - name: Run unit tests
         run: gradle testDebugUnitTest --no-daemon --stacktrace
 
@@ -39,14 +47,14 @@ jobs:
       - name: Rename APK files
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/debug/app-debug.apk dist/MeshLink-v1.0.0-debug.apk
-          cp app/build/outputs/apk/release/app-release.apk dist/MeshLink-v1.0.0-release.apk
+          cp app/build/outputs/apk/debug/app-debug.apk "dist/MeshLink-${{ steps.ver.outputs.tag }}-debug.apk"
+          cp app/build/outputs/apk/release/app-release.apk "dist/MeshLink-${{ steps.ver.outputs.tag }}-release.apk"
           ls -lh dist/
 
       - name: Upload APK Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: MeshLink-APK
+          name: MeshLink-APK-${{ steps.ver.outputs.tag }}
           path: dist/*.apk
           retention-days: 90
 
@@ -54,20 +62,24 @@ jobs:
         if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.0
-          name: "MeshLink v1.0.0 — Offline Mesh Messenger APK"
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: "MeshLink ${{ steps.ver.outputs.tag }} — Offline Mesh Messenger APK"
+          make_latest: "true"
           body: |
-            ## MeshLink v1.0.0
-            Offline **Bluetooth + BLE + WiFi Direct + WiFi LAN** Multi-Hop Mesh Messenger, Audio/Video Caller & Media Sharing Android App.
+            ## MeshLink ${{ steps.ver.outputs.tag }}
+            Offline **Bluetooth + BLE + WiFi Direct + WiFi LAN / Hotspot** Multi-Hop Mesh Messenger, Audio/Video Caller & Media Sharing Android App.
+
+            ### What's New in v1.1.0
+            - **Ultra-Fast Discovery (<1s on Hotspot/WiFi):** Fixed TCP port `45455` + UDP broadcast beacon (`45456`) + Hotspot gateway auto-probe + WiFi MulticastLock!
+            - **Glare-Free Bluetooth/WiFi Direct Connect:** Deterministic tie-breaking eliminates simultaneous dial collisions.
+            - **Auto Radio Enable Prompts:** One-tap Bluetooth enable & WiFi panel prompt when opening the app.
+            - **Fast Rescan Button:** Instant manual scan button in the top bar.
+            - **Built-In Auto-Updater:** Checks GitHub Releases automatically, downloads APK inside the app with live progress bar, and installs in one tap!
 
             **Developer:** [Akash Dehariya](https://akashdehariya.github.io/Akash-Dehariya/)
             **License:** MIT
-
-            ### Install
-            Download **`MeshLink-v1.0.0-release.apk`** below and install it on two or more Android phones (Android 7.0+).
-            No internet, no SIM card, no account required!
           files: |
-            dist/MeshLink-v1.0.0-debug.apk
-            dist/MeshLink-v1.0.0-release.apk
+            dist/MeshLink-${{ steps.ver.outputs.tag }}-debug.apk
+            dist/MeshLink-${{ steps.ver.outputs.tag }}-release.apk
           draft: false
           prerelease: false

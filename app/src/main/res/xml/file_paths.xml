@@ -2,4 +2,5 @@
 <paths>
     <files-path name="mesh_media" path="media/" />
     <cache-path name="mesh_cache" path="/" />
+    <external-cache-path name="mesh_ext_cache" path="/" />
 </paths>
