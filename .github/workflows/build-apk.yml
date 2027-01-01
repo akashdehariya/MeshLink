@@ -69,12 +69,12 @@ jobs:
             ## MeshLink ${{ steps.ver.outputs.tag }}
             Offline **Bluetooth + BLE + WiFi Direct + WiFi LAN / Hotspot** Multi-Hop Mesh Messenger, Audio/Video Caller & Media Sharing Android App.
 
-            ### What's New in v1.1.0
-            - **Ultra-Fast Discovery (<1s on Hotspot/WiFi):** Fixed TCP port `45455` + UDP broadcast beacon (`45456`) + Hotspot gateway auto-probe + WiFi MulticastLock!
-            - **Glare-Free Bluetooth/WiFi Direct Connect:** Deterministic tie-breaking eliminates simultaneous dial collisions.
-            - **Auto Radio Enable Prompts:** One-tap Bluetooth enable & WiFi panel prompt when opening the app.
-            - **Fast Rescan Button:** Instant manual scan button in the top bar.
-            - **Built-In Auto-Updater:** Checks GitHub Releases automatically, downloads APK inside the app with live progress bar, and installs in one tap!
+            ### What's New in v1.2.0
+            - **Zero-Lag 20ms Audio Engine:** `640`-byte PCM chunks, `PERFORMANCE_MODE_LOW_LATENCY`, hardware AEC/NS/AGC, urgent audio priority & bounded 8-frame jitter queue.
+            - **Single-Pass Video Engine (~10–15 FPS):** Eliminated double JPEG encode/decode, reusable NV21 buffers, real `SENSOR_ORIENTATION`, & dynamic presets (`AUTO`, `LOW_LATENCY`, `BALANCED`, `HD`).
+            - **Binary Call Frames & Conflated Video Lanes:** Compact binary wire format removes Base64/JSON overhead and isolates video from stalling 20ms audio.
+            - **Stable Scanning Fixes:** `initiatingNames` handshake separation, `700ms` BT/WiFi Direct restart gap (fixes `8001 ALREADY_ADVERTISING`), exponential backoff, live TCP liveness checks & 1.5s UDP cooldown.
+            - **Upgraded UI & Diagnostics:** Live Call Telemetry & Health Grade (`A/B/C/D`), Auto-Recovery banner, RMS waveform meter, Audio/Video Loopback Test Lab, Peer Radar Inspector, Fast Burst Scanner, EMA Signal Bars & QR Pairing!
 
             **Developer:** [Akash Dehariya](https://akashdehariya.github.io/Akash-Dehariya/)
             **License:** MIT

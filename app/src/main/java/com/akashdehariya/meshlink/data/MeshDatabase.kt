@@ -7,7 +7,7 @@ import android.database.sqlite.SQLiteOpenHelper
 import com.akashdehariya.meshlink.model.CallRecord
 import com.akashdehariya.meshlink.model.ChatMessage
 
-class MeshDatabase(context: Context) : SQLiteOpenHelper(context, "meshlink.db", null, 1) {
+class MeshDatabase(context: Context) : SQLiteOpenHelper(context, "meshlink.db", null, 2) {
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
@@ -47,13 +47,24 @@ class MeshDatabase(context: Context) : SQLiteOpenHelper(context, "meshlink.db", 
                 outgoing INTEGER NOT NULL,
                 duration_sec INTEGER NOT NULL,
                 route TEXT NOT NULL,
-                ts INTEGER NOT NULL
+                ts INTEGER NOT NULL,
+                avg_rtt_ms INTEGER NOT NULL DEFAULT 0,
+                loss_pct REAL NOT NULL DEFAULT 0,
+                avg_fps INTEGER NOT NULL DEFAULT 0,
+                health_grade TEXT NOT NULL DEFAULT 'A'
             )
             """.trimIndent()
         )
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) {
+            try { db.execSQL("ALTER TABLE calls ADD COLUMN avg_rtt_ms INTEGER NOT NULL DEFAULT 0") } catch (_: Exception) {}
+            try { db.execSQL("ALTER TABLE calls ADD COLUMN loss_pct REAL NOT NULL DEFAULT 0") } catch (_: Exception) {}
+            try { db.execSQL("ALTER TABLE calls ADD COLUMN avg_fps INTEGER NOT NULL DEFAULT 0") } catch (_: Exception) {}
+            try { db.execSQL("ALTER TABLE calls ADD COLUMN health_grade TEXT NOT NULL DEFAULT 'A'") } catch (_: Exception) {}
+        }
+    }
 
     @Synchronized
     fun insertMessage(m: ChatMessage) {
@@ -139,6 +150,10 @@ class MeshDatabase(context: Context) : SQLiteOpenHelper(context, "meshlink.db", 
             put("duration_sec", r.durationSec)
             put("route", r.route)
             put("ts", r.ts)
+            put("avg_rtt_ms", r.avgRttMs)
+            put("loss_pct", r.lossPct)
+            put("avg_fps", r.avgFps)
+            put("health_grade", r.healthGrade)
         }
         writableDatabase.insertWithOnConflict("calls", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
     }
@@ -161,7 +176,11 @@ class MeshDatabase(context: Context) : SQLiteOpenHelper(context, "meshlink.db", 
                         outgoing = it.getInt(it.getColumnIndexOrThrow("outgoing")) == 1,
                         durationSec = it.getInt(it.getColumnIndexOrThrow("duration_sec")),
                         route = it.getString(it.getColumnIndexOrThrow("route")),
-                        ts = it.getLong(it.getColumnIndexOrThrow("ts"))
+                        ts = it.getLong(it.getColumnIndexOrThrow("ts")),
+                        avgRttMs = it.getLong(it.getColumnIndexOrThrow("avg_rtt_ms")),
+                        lossPct = it.getFloat(it.getColumnIndexOrThrow("loss_pct")),
+                        avgFps = it.getInt(it.getColumnIndexOrThrow("avg_fps")),
+                        healthGrade = it.getString(it.getColumnIndexOrThrow("health_grade")) ?: "A"
                     )
                 )
             }

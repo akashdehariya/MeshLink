@@ -6,6 +6,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -49,6 +50,7 @@ import com.akashdehariya.meshlink.BuildConfig
 import com.akashdehariya.meshlink.data.PrefsStore
 import com.akashdehariya.meshlink.mesh.MeshManager
 import com.akashdehariya.meshlink.model.AppSettings
+import com.akashdehariya.meshlink.model.VideoQualityPreset
 import com.akashdehariya.meshlink.ui.theme.BgCard
 import com.akashdehariya.meshlink.ui.theme.BorderHairline
 import com.akashdehariya.meshlink.ui.theme.Cyan
@@ -121,7 +123,7 @@ fun SettingsScreen(
                     onClick = {
                         if (nameDraft.isNotBlank()) manager.updateSettings(settings.copy(name = nameDraft.trim()))
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = Emerald, contentColor = Color(0xFF04130F)),
+                    colors = ButtonDefaults.buttonColors(containerColor = Emerald, contentColor = Color(0xFF031710)),
                     shape = RoundedCornerShape(12.dp)
                 ) {
                     Text(if (hi) "सेव करें" else "Save Profile", fontWeight = FontWeight.Bold)
@@ -129,7 +131,70 @@ fun SettingsScreen(
             }
         }
 
-        // Mesh & Bandwidth
+        // Anti-Lag Call & Video Controls
+        Surface(
+            color = BgCard,
+            shape = RoundedCornerShape(16.dp),
+            border = BorderStroke(1.dp, BorderHairline),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(if (hi) "एंटी-लैग कॉल सेटिंग्स" else "Anti-Lag Call Engine", color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.5.sp)
+
+                Text(if (hi) "डिफ़ॉल्ट वीडियो क्वालिटी" else "Default Quality Preset", color = TextMuted, fontSize = 12.sp)
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    VideoQualityPreset.entries.forEach { preset ->
+                        val sel = settings.defaultQuality == preset
+                        Surface(
+                            color = if (sel) Emerald else Color(0xFF0D1F21),
+                            shape = RoundedCornerShape(999.dp),
+                            border = BorderStroke(1.dp, if (sel) Emerald else BorderHairline),
+                            modifier = Modifier.clickable { manager.updateSettings(settings.copy(defaultQuality = preset)) }
+                        ) {
+                            Text(
+                                preset.label(hi),
+                                color = if (sel) Color(0xFF031710) else TextPrimary,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+                }
+
+                Text("${if (hi) "अधिकतम बिटरेट" else "Max Bitrate"}: ${settings.maxBitrateKbps} kbps", color = TextPrimary, fontSize = 13.sp)
+                Slider(
+                    value = settings.maxBitrateKbps.toFloat(),
+                    onValueChange = { manager.updateSettings(settings.copy(maxBitrateKbps = it.toInt())) },
+                    valueRange = 150f..1200f,
+                    colors = SliderDefaults.colors(thumbColor = Emerald, activeTrackColor = Emerald)
+                )
+
+                SettingSwitch(
+                    title = if (hi) "इको कैंसलेशन (AEC)" else "Echo Cancellation",
+                    subtitle = if (hi) "स्पीकर पर आवाज़ गूँजना रोके" else "Hardware AcousticEchoCanceler",
+                    checked = settings.echoCancellation,
+                    onChange = { manager.updateSettings(settings.copy(echoCancellation = it)) }
+                )
+                SettingSwitch(
+                    title = if (hi) "नॉइज़ सप्रेशन (NS)" else "Noise Suppression",
+                    subtitle = if (hi) "बैकग्राउंड शोर कम करे" else "Hardware NoiseSuppressor",
+                    checked = settings.noiseSuppression,
+                    onChange = { manager.updateSettings(settings.copy(noiseSuppression = it)) }
+                )
+                SettingSwitch(
+                    title = if (hi) "फ्रेमरेट बनाए रखें" else "Maintain Framerate",
+                    subtitle = if (hi) "धीमे लिंक पर रिज़ॉल्यूशन घटाकर स्मूथ FPS रखें" else "Prefer smooth FPS over resolution in Auto mode",
+                    checked = settings.maintainFramerate,
+                    onChange = { manager.updateSettings(settings.copy(maintainFramerate = it)) }
+                )
+            }
+        }
+
+        // Mesh & Scanner Tuning
         Surface(
             color = BgCard,
             shape = RoundedCornerShape(16.dp),
@@ -137,7 +202,7 @@ fun SettingsScreen(
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(if (hi) "मेश और कॉल सेटिंग्स" else "Mesh & Call Settings", color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.5.sp)
+                Text(if (hi) "मेश और स्कैनर सेटिंग्स" else "Mesh & Scanner Tuning", color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.5.sp)
 
                 SettingSwitch(
                     title = if (hi) "रिले नोड बनें (High Range)" else "Act as Relay Node",
@@ -146,14 +211,20 @@ fun SettingsScreen(
                     onChange = { manager.updateSettings(settings.copy(relayEnabled = it)) }
                 )
                 SettingSwitch(
+                    title = if (hi) "फ़ास्ट बर्स्ट स्कैन" else "Fast Burst Scan",
+                    subtitle = if (hi) "जब कोई दोस्त न हो तो तेज़ खोज करें" else "Faster adaptive interval when searching",
+                    checked = settings.fastBurstScan,
+                    onChange = { manager.updateSettings(settings.copy(fastBurstScan = it)) }
+                )
+                SettingSwitch(
                     title = if (hi) "Bluetooth + WiFi Direct (Nearby)" else "Bluetooth + WiFi Direct",
-                    subtitle = if (hi) "Google Nearby cluster mesh" else "Google Nearby cluster mesh",
+                    subtitle = "Google Nearby cluster mesh",
                     checked = settings.nearbyEnabled,
                     onChange = { manager.updateSettings(settings.copy(nearbyEnabled = it)) }
                 )
                 SettingSwitch(
                     title = if (hi) "WiFi LAN / Hotspot Socket" else "WiFi LAN / Hotspot Mesh",
-                    subtitle = if (hi) "बिना Play Services भी काम करता है" else "mDNS + direct TCP sockets",
+                    subtitle = "mDNS + UDP beacon + TCP sockets",
                     checked = settings.lanEnabled,
                     onChange = { manager.updateSettings(settings.copy(lanEnabled = it)) }
                 )
@@ -162,12 +233,6 @@ fun SettingsScreen(
                     subtitle = if (hi) "कमज़ोर सिग्नल पर तेज़ ट्रांसफ़र" else "Compress photos for fast relay hops",
                     checked = settings.dataSaver,
                     onChange = { manager.updateSettings(settings.copy(dataSaver = it)) }
-                )
-                SettingSwitch(
-                    title = if (hi) "लो-बिटरेट वीडियो कॉल" else "Low-Bitrate Video Mode",
-                    subtitle = if (hi) "धीमे कनेक्शन पर स्थिर वीडियो" else "Smoother calls on weak links",
-                    checked = settings.lowBitrateVideo,
-                    onChange = { manager.updateSettings(settings.copy(lowBitrateVideo = it)) }
                 )
 
                 Spacer(Modifier.height(4.dp))
@@ -180,12 +245,28 @@ fun SettingsScreen(
                     colors = SliderDefaults.colors(thumbColor = Emerald, activeTrackColor = Emerald)
                 )
 
+                Text("${if (hi) "Dedup विंडो" else "Dedup Window"}: ${settings.dedupWindowSec}s", color = TextPrimary, fontSize = 13.sp)
+                Slider(
+                    value = settings.dedupWindowSec.toFloat(),
+                    onValueChange = { manager.updateSettings(settings.copy(dedupWindowSec = it.toInt())) },
+                    valueRange = 10f..120f,
+                    colors = SliderDefaults.colors(thumbColor = Cyan, activeTrackColor = Cyan)
+                )
+
+                Text("${if (hi) "Stale नोड टाइमआउट" else "Stale Node Timeout"}: ${settings.staleTimeoutSec}s", color = TextPrimary, fontSize = 13.sp)
+                Slider(
+                    value = settings.staleTimeoutSec.toFloat(),
+                    onValueChange = { manager.updateSettings(settings.copy(staleTimeoutSec = it.toInt())) },
+                    valueRange = 30f..300f,
+                    colors = SliderDefaults.colors(thumbColor = Cyan, activeTrackColor = Cyan)
+                )
+
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
                         onClick = { manager.updateSettings(settings.copy(lang = "hi")) },
                         colors = ButtonDefaults.buttonColors(
                             containerColor = if (hi) Emerald else BgCard,
-                            contentColor = if (hi) Color(0xFF04130F) else TextMuted
+                            contentColor = if (hi) Color(0xFF031710) else TextMuted
                         ),
                         border = BorderStroke(1.dp, if (hi) Emerald else BorderHairline)
                     ) { Text("हिंदी", fontWeight = FontWeight.Bold) }
@@ -193,7 +274,7 @@ fun SettingsScreen(
                         onClick = { manager.updateSettings(settings.copy(lang = "en")) },
                         colors = ButtonDefaults.buttonColors(
                             containerColor = if (!hi) Emerald else BgCard,
-                            contentColor = if (!hi) Color(0xFF04130F) else TextMuted
+                            contentColor = if (!hi) Color(0xFF031710) else TextMuted
                         ),
                         border = BorderStroke(1.dp, if (!hi) Emerald else BorderHairline)
                     ) { Text("English", fontWeight = FontWeight.Bold) }
@@ -201,7 +282,7 @@ fun SettingsScreen(
             }
         }
 
-        // Data controls
+        // Data & Auto Updater
         Surface(
             color = BgCard,
             shape = RoundedCornerShape(16.dp),
@@ -209,7 +290,7 @@ fun SettingsScreen(
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(if (hi) "डेटा और सुरक्षा" else "Data & Security", color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                Text(if (hi) "डेटा, सुरक्षा & अपडेट" else "Data, Security & Updates", color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                 Text(
                     if (hi) "🔒 डायरेक्ट चैट ECDH P-256 + AES-256-GCM से सुरक्षित है।"
                     else "🔒 Direct chats are encrypted with ECDH P-256 + AES-256-GCM.",
@@ -250,6 +331,24 @@ fun SettingsScreen(
             }
         }
 
+        // What's New in v1.2.0 Card
+        Surface(
+            color = BgCard,
+            shape = RoundedCornerShape(16.dp),
+            border = BorderStroke(1.dp, Emerald.copy(alpha = 0.3f)),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("What's New in v1.2.0", color = Emerald, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                Text("• Zero-lag 20ms PCM audio + AEC/NS/AGC + jitter buffer", color = TextMuted, fontSize = 12.sp)
+                Text("• Single-pass NV21 video engine + binary frames (~15 FPS)", color = TextMuted, fontSize = 12.sp)
+                Text("• Conflated video lanes so audio never stalls", color = TextMuted, fontSize = 12.sp)
+                Text("• Live Call Telemetry, Auto-Recovery & Loopback Test Lab", color = TextMuted, fontSize = 12.sp)
+                Text("• Fixed BT/WiFi Direct 8001 bug + live TCP socket check", color = TextMuted, fontSize = 12.sp)
+                Text("• QR Pairing, EMA Signal Bars & Peer Radar Inspector", color = TextMuted, fontSize = 12.sp)
+            }
+        }
+
         DeveloperCreditCard(
             hi = hi,
             onOpenUrl = { url ->
@@ -278,7 +377,7 @@ private fun SettingSwitch(title: String, subtitle: String, checked: Boolean, onC
         Switch(
             checked = checked,
             onCheckedChange = onChange,
-            colors = SwitchDefaults.colors(checkedTrackColor = Emerald, checkedThumbColor = Color(0xFF04130F))
+            colors = SwitchDefaults.colors(checkedTrackColor = Emerald, checkedThumbColor = Color(0xFF031710))
         )
     }
 }

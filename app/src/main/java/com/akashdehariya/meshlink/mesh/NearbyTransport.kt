@@ -21,10 +21,14 @@ import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Fast, glare-free Bluetooth Classic + BLE + WiFi Direct multi-peer cluster transport
+ * Stable Bluetooth Classic + BLE + WiFi Direct multi-peer cluster transport
  * powered by Google Nearby Connections (Strategy.P2P_CLUSTER).
- * Uses deterministic tie-breaking so two phones discovering each other simultaneously
- * connect immediately instead of colliding!
+ *
+ * v1.2.0 fixes:
+ *  - Separates initiatingNames from connectedEndpoints (registers peer ONLY on success!)
+ *  - 700ms restart gap in forceRescan() to eliminate STATUS_ALREADY_ADVERTISING errors
+ *  - Exponential backoff retries (2s -> 4s -> 8s) on advertising/discovery failures
+ *  - Cleans up pendingEndpoints & initiatingNames in onEndpointLost()
  */
 class NearbyTransport(
     private val context: Context,
@@ -36,9 +40,12 @@ class NearbyTransport(
     private val client: ConnectionsClient by lazy { Nearby.getConnectionsClient(context) }
     private val handler = Handler(Looper.getMainLooper())
     private val connectedEndpoints = ConcurrentHashMap<String, String>()
+    private val initiatingNames = ConcurrentHashMap<String, String>()
     private val pendingEndpoints = ConcurrentHashMap.newKeySet<String>()
     private val pendingFilePayloads = ConcurrentHashMap<Long, Payload>()
     private var localTag: String = "MeshLink"
+    private var advRetryMs = 2000L
+    private var discRetryMs = 2000L
 
     @Volatile var isRunning = false
         private set
@@ -50,6 +57,8 @@ class NearbyTransport(
             return
         }
         isRunning = true
+        advRetryMs = 2000L
+        discRetryMs = 2000L
         onStatusChange("Scanning BT + WiFi Direct…")
         startAdvertising()
         startDiscovery()
@@ -57,18 +66,22 @@ class NearbyTransport(
 
     fun forceRescan() {
         if (!isRunning) return
+        handler.removeCallbacksAndMessages(null)
         try {
             client.stopDiscovery()
             client.stopAdvertising()
         } catch (_: Exception) {
         }
-        onStatusChange("Fast Rescanning…")
+        onStatusChange("Restarting radio scan…")
+        // 700ms cooldown prevents ALREADY_ADVERTISING / silent failures on Vivo, Xiaomi, Realme, Samsung
         handler.postDelayed({
             if (isRunning) {
+                advRetryMs = 2000L
+                discRetryMs = 2000L
                 startAdvertising()
                 startDiscovery()
             }
-        }, 250)
+        }, 700L)
     }
 
     fun stop() {
@@ -81,6 +94,7 @@ class NearbyTransport(
         } catch (_: Exception) {
         }
         connectedEndpoints.clear()
+        initiatingNames.clear()
         pendingEndpoints.clear()
         onStatusChange("Stopped")
     }
@@ -116,14 +130,23 @@ class NearbyTransport(
             .build()
         client.startAdvertising(localTag, SERVICE_ID, lifecycleCallback, opts)
             .addOnSuccessListener {
+                advRetryMs = 2000L
                 onStatusChange("Active (BT + BLE + WiFi Direct)")
             }
             .addOnFailureListener { e ->
-                Log.w(TAG, "Advertising failed: ${e.message}")
-                onStatusChange("Check BT/Location (${e.localizedMessage ?: "retry"})")
+                val msg = e.localizedMessage ?: "retry"
+                if (msg.contains("ALREADY_ADVERTISING", ignoreCase = true) || msg.contains("8001")) {
+                    // Already advertising cleanly — update status instead of flashing error
+                    onStatusChange("Active (BT + BLE + WiFi Direct)")
+                    return@addOnFailureListener
+                }
+                Log.w(TAG, "Advertising failed: $msg")
+                onStatusChange("Retrying BT/WiFi Direct…")
+                val delay = advRetryMs
+                advRetryMs = (advRetryMs * 2L).coerceAtMost(8000L)
                 handler.postDelayed({
                     if (isRunning) startAdvertising()
-                }, 4000)
+                }, delay)
             }
     }
 
@@ -132,21 +155,32 @@ class NearbyTransport(
             .setStrategy(Strategy.P2P_CLUSTER)
             .build()
         client.startDiscovery(SERVICE_ID, discoveryCallback, opts)
+            .addOnSuccessListener {
+                discRetryMs = 2000L
+            }
             .addOnFailureListener { e ->
-                Log.w(TAG, "Discovery failed: ${e.message}")
+                val msg = e.localizedMessage ?: "retry"
+                if (msg.contains("ALREADY_DISCOVERING", ignoreCase = true) || msg.contains("8002")) {
+                    return@addOnFailureListener
+                }
+                Log.w(TAG, "Discovery failed: $msg")
+                val delay = discRetryMs
+                discRetryMs = (discRetryMs * 2L).coerceAtMost(8000L)
                 handler.postDelayed({
                     if (isRunning) startDiscovery()
-                }, 4000)
+                }, delay)
             }
     }
 
-    private fun dialEndpoint(endpointId: String) {
+    private fun dialEndpoint(endpointId: String, remoteName: String) {
         if (!isRunning || connectedEndpoints.containsKey(endpointId) || !pendingEndpoints.add(endpointId)) {
             return
         }
+        initiatingNames[endpointId] = remoteName
         client.requestConnection(localTag, endpointId, lifecycleCallback)
             .addOnFailureListener { e ->
                 pendingEndpoints.remove(endpointId)
+                initiatingNames.remove(endpointId)
                 Log.d(TAG, "requestConnection skipped for $endpointId: ${e.message}")
             }
     }
@@ -155,37 +189,37 @@ class NearbyTransport(
         override fun onEndpointFound(endpointId: String, info: DiscoveredEndpointInfo) {
             if (connectedEndpoints.containsKey(endpointId) || pendingEndpoints.contains(endpointId)) return
 
-            // Glare-free deterministic tie-breaking: higher tag connects immediately;
-            // lower tag waits 900ms as fallback if the other side hasn't initiated yet.
             if (localTag >= info.endpointName) {
-                dialEndpoint(endpointId)
+                dialEndpoint(endpointId, info.endpointName)
             } else {
                 handler.postDelayed({
                     if (!connectedEndpoints.containsKey(endpointId) && !pendingEndpoints.contains(endpointId)) {
-                        dialEndpoint(endpointId)
+                        dialEndpoint(endpointId, info.endpointName)
                     }
-                }, 900)
+                }, 900L)
             }
         }
 
         override fun onEndpointLost(endpointId: String) {
             pendingEndpoints.remove(endpointId)
+            initiatingNames.remove(endpointId)
         }
     }
 
     private val lifecycleCallback = object : ConnectionLifecycleCallback() {
         override fun onConnectionInitiated(endpointId: String, info: ConnectionInfo) {
+            // Do NOT add to connectedEndpoints before handshake succeeds!
             pendingEndpoints.add(endpointId)
-            // Auto-accept immediately for zero-friction mesh formation
+            initiatingNames[endpointId] = info.endpointName
             client.acceptConnection(endpointId, payloadCallback)
-            connectedEndpoints[endpointId] = info.endpointName
         }
 
         override fun onConnectionResult(endpointId: String, result: ConnectionResolution) {
             pendingEndpoints.remove(endpointId)
+            val resolvedName = initiatingNames.remove(endpointId) ?: endpointId
             if (result.status.isSuccess) {
-                val epName = connectedEndpoints[endpointId] ?: endpointId
-                onEndpointConnected(endpointId, epName)
+                connectedEndpoints[endpointId] = resolvedName
+                onEndpointConnected(endpointId, resolvedName)
             } else {
                 connectedEndpoints.remove(endpointId)
             }
@@ -193,6 +227,7 @@ class NearbyTransport(
 
         override fun onDisconnected(endpointId: String) {
             pendingEndpoints.remove(endpointId)
+            initiatingNames.remove(endpointId)
             connectedEndpoints.remove(endpointId)
             onEndpointDisconnected(endpointId)
         }

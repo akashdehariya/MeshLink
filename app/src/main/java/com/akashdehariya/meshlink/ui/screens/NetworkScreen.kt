@@ -1,5 +1,8 @@
 package com.akashdehariya.meshlink.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.BorderStroke
@@ -17,11 +20,15 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
@@ -35,11 +42,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.akashdehariya.meshlink.mesh.LanTransport
 import com.akashdehariya.meshlink.mesh.MeshManager
+import com.akashdehariya.meshlink.mesh.PairingUri
+import com.akashdehariya.meshlink.model.MeshPeer
+import com.akashdehariya.meshlink.model.ScanMetrics
+import com.akashdehariya.meshlink.ui.components.QrCodeImage
+import com.akashdehariya.meshlink.ui.components.SignalBars
 import com.akashdehariya.meshlink.ui.components.StatusPill
 import com.akashdehariya.meshlink.ui.theme.Amber
 import com.akashdehariya.meshlink.ui.theme.BgCard
@@ -49,10 +62,15 @@ import com.akashdehariya.meshlink.ui.theme.Danger
 import com.akashdehariya.meshlink.ui.theme.Emerald
 import com.akashdehariya.meshlink.ui.theme.TextMuted
 import com.akashdehariya.meshlink.ui.theme.TextPrimary
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @Composable
 fun NetworkScreen(
     manager: MeshManager,
+    peers: List<MeshPeer>,
+    scanMetrics: ScanMetrics,
     isRadioRunning: Boolean,
     nearbyStatus: String,
     lanStatus: String,
@@ -61,9 +79,11 @@ fun NetworkScreen(
 ) {
     val hi = lang == "hi"
     val context = LocalContext.current
-    var manualIp by remember { mutableStateOf("") }
-    var manualPort by remember { mutableStateOf(LanTransport.PORT.toString()) }
+    var pairingInput by remember { mutableStateOf("") }
+    var pairingError by remember { mutableStateOf<String?>(null) }
+    var showQr by remember { mutableStateOf(true) }
     val localIp = remember(isRadioRunning, lanStatus) { LanTransport.getLocalIpAddress() ?: "WiFi / Hotspot Off" }
+    val myPairUri = remember(isRadioRunning, lanStatus) { manager.getPairingUri() }
 
     Column(
         modifier = Modifier
@@ -72,7 +92,7 @@ fun NetworkScreen(
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // Radio Power Card
+        // Fast Burst Scanner Card
         Surface(
             color = BgCard,
             shape = RoundedCornerShape(16.dp),
@@ -86,7 +106,7 @@ fun NetworkScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        if (hi) "मेश रेडियो कंट्रोल" else "Mesh Radio Control",
+                        if (hi) "मेश रेडियो & फ़ास्ट स्कैनर" else "Fast Burst Scanner",
                         color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.5.sp
                     )
                     StatusPill(
@@ -95,25 +115,53 @@ fun NetworkScreen(
                     )
                 }
 
+                if (scanMetrics.isBurstScanning) {
+                    LinearProgressIndicator(
+                        progress = { scanMetrics.burstProgress.coerceIn(0f, 1f) },
+                        color = Emerald,
+                        trackColor = Color(0xFF1A3134),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
+                val lastScanText = if (scanMetrics.lastScanMs > 0L) {
+                    SimpleDateFormat("HH:mm:ss", Locale.US).format(Date(scanMetrics.lastScanMs))
+                } else "—"
+
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    ScanMetricMini(if (hi) "मिले" else "Found", "${peers.size}")
+                    ScanMetricMini(if (hi) "डुप्लीकेट" else "Dedup", "${scanMetrics.duplicatesBlocked}")
+                    ScanMetricMini(if (hi) "इंटरवल" else "Interval", "${scanMetrics.adaptiveIntervalMs / 1000}s")
+                    ScanMetricMini(if (hi) "पिछला" else "Last", lastScanText)
+                }
+
                 RadioStatusLine("Bluetooth + BLE + WiFi Direct", nearbyStatus, if (nearbyStatus.startsWith("Active")) Emerald else Amber)
                 RadioStatusLine("WiFi LAN / Hotspot Mesh", lanStatus, if (lanStatus.startsWith("LAN Live")) Emerald else Amber)
                 RadioStatusLine("Local IP", "$localIp : ${manager.lanTransport.localPort}", Cyan)
 
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
+                        onClick = { manager.forceRescan() },
+                        colors = ButtonDefaults.buttonColors(containerColor = Cyan, contentColor = Color(0xFF031516)),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(if (hi) "बर्स्ट स्कैन" else "Burst Scan", fontWeight = FontWeight.Bold)
+                    }
+                    Button(
                         onClick = {
                             if (isRadioRunning) manager.stopRadios() else onRequestPermissionsAndStart()
                         },
                         colors = ButtonDefaults.buttonColors(
                             containerColor = if (isRadioRunning) Danger else Emerald,
-                            contentColor = if (isRadioRunning) Color.White else Color(0xFF04130F)
+                            contentColor = if (isRadioRunning) Color.White else Color(0xFF031710)
                         ),
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.weight(1f)
                     ) {
                         Text(
-                            if (isRadioRunning) (if (hi) "मेश बंद करें" else "Stop Mesh")
-                            else (if (hi) "मेश चालू करें" else "Start Mesh"),
+                            if (isRadioRunning) (if (hi) "बंद करें" else "Stop")
+                            else (if (hi) "चालू करें" else "Start"),
                             fontWeight = FontWeight.Bold
                         )
                     }
@@ -121,70 +169,124 @@ fun NetworkScreen(
             }
         }
 
-        // Manual LAN / Hotspot Bridge Peer Connect
+        // Nearby Signal Bars List (Smoothed EMA RSSI)
+        if (peers.isNotEmpty()) {
+            Surface(
+                color = BgCard,
+                shape = RoundedCornerShape(16.dp),
+                border = BorderStroke(1.dp, BorderHairline),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        if (hi) "सिग्नल स्ट्रेंथ (EMA Smoothed)" else "Signal Strength (EMA Smoothed)",
+                        color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 14.5.sp
+                    )
+                    peers.forEach { p ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(p.name, color = TextPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
+                                Text("${p.transport.label} • ${p.rssiDbm} dBm • ${p.latencyMs?.let { "${it}ms" } ?: "${p.hops}h"}", color = TextMuted, fontSize = 11.sp)
+                            }
+                            SignalBars(p.signalBars)
+                        }
+                    }
+                }
+            }
+        }
+
+        // QR Code Pairing & Manual Peer ID / URI Pairing
         Surface(
             color = BgCard,
             shape = RoundedCornerShape(16.dp),
             border = BorderStroke(1.dp, BorderHairline),
             modifier = Modifier.fillMaxWidth()
         ) {
-            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    if (hi) "मैनुअल WiFi / हॉटस्पॉट ब्रिज" else "Manual WiFi / Hotspot Bridge",
-                    color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp
-                )
-                Text(
-                    if (hi) "अगर किसी राउटर/हॉटस्पॉट में ऑटो-डिस्कवरी ब्लॉक हो, तो दोस्त का IP और Port डालकर सीधे जोड़ें।"
-                    else "If mDNS is blocked on a hotspot, connect directly using the peer’s IP and port.",
-                    color = TextMuted, fontSize = 12.sp
-                )
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = manualIp,
-                        onValueChange = { manualIp = it },
-                        placeholder = { Text("192.168.43.1", color = TextMuted) },
-                        singleLine = true,
-                        shape = RoundedCornerShape(12.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = Emerald,
-                            unfocusedBorderColor = BorderHairline,
-                            focusedTextColor = TextPrimary,
-                            unfocusedTextColor = TextPrimary
-                        ),
-                        modifier = Modifier.weight(1f)
-                    )
-                    OutlinedTextField(
-                        value = manualPort,
-                        onValueChange = { manualPort = it },
-                        placeholder = { Text("45455", color = TextMuted) },
-                        singleLine = true,
-                        shape = RoundedCornerShape(12.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = Emerald,
-                            unfocusedBorderColor = BorderHairline,
-                            focusedTextColor = TextPrimary,
-                            unfocusedTextColor = TextPrimary
-                        ),
-                        modifier = Modifier.width(96.dp)
-                    )
+            Column(
+                modifier = Modifier.padding(14.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Rounded.QrCode2, null, tint = Emerald)
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            if (hi) "QR पेयरिंग & मैनुअल कनेक्ट" else "QR & Manual Pairing",
+                            color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp
+                        )
+                    }
+                    OutlinedButton(onClick = { showQr = !showQr }) {
+                        Text(if (showQr) "Hide" else "Show", color = Cyan, fontSize = 11.5.sp)
+                    }
                 }
+
+                if (showQr) {
+                    QrCodeImage(content = myPairUri, size = 176.dp)
+                    Text(
+                        myPairUri,
+                        color = TextMuted,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cb?.setPrimaryClip(ClipData.newPlainText("MeshLink Pair URI", myPairUri))
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Rounded.ContentCopy, null, tint = Emerald)
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (hi) "पेयरिंग लिंक कॉपी करें" else "Copy Pairing Link", color = Emerald)
+                    }
+                }
+
+                OutlinedTextField(
+                    value = pairingInput,
+                    onValueChange = {
+                        pairingInput = it
+                        pairingError = null
+                    },
+                    placeholder = { Text("meshlink://pair?… | 192.168.43.1 | m-nodeid", color = TextMuted, fontSize = 12.sp) },
+                    singleLine = true,
+                    isError = pairingError != null,
+                    supportingText = pairingError?.let { msg -> { Text(msg, color = Danger, fontSize = 11.sp) } },
+                    shape = RoundedCornerShape(12.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = Emerald,
+                        unfocusedBorderColor = BorderHairline,
+                        focusedTextColor = TextPrimary,
+                        unfocusedTextColor = TextPrimary
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                )
                 Button(
                     onClick = {
-                        if (manualIp.isNotBlank()) {
-                            manager.connectLanIp(manualIp, manualPort.toIntOrNull() ?: LanTransport.PORT)
-                            manualIp = ""
+                        if (PairingUri.parse(pairingInput) == null) {
+                            pairingError = if (hi) "मान्य meshlink:// लिंक, IP या Node ID डालें" else "Enter a valid meshlink:// URI, IPv4, or Node ID"
+                        } else if (manager.pairWithInput(pairingInput)) {
+                            pairingInput = ""
+                            pairingError = null
                         }
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = Cyan, contentColor = Color(0xFF04111C)),
+                    colors = ButtonDefaults.buttonColors(containerColor = Emerald, contentColor = Color(0xFF031710)),
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text(if (hi) "सीधे कनेक्ट करें" else "Connect Direct", fontWeight = FontWeight.Bold)
+                    Text(if (hi) "पेयर / कनेक्ट करें" else "Pair / Connect", fontWeight = FontWeight.Bold)
                 }
             }
         }
 
-        // Developer Credit Card
         DeveloperCreditCard(
             hi = hi,
             onOpenUrl = { url ->
@@ -194,6 +296,14 @@ fun NetworkScreen(
                 }
             }
         )
+    }
+}
+
+@Composable
+private fun ScanMetricMini(label: String, value: String) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(value, color = Emerald, fontWeight = FontWeight.ExtraBold, fontSize = 15.sp)
+        Text(label, color = TextMuted, fontSize = 10.5.sp)
     }
 }
 

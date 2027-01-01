@@ -86,7 +86,10 @@ fun MeshAppRoot(
     val nearbyStatus by manager.nearbyStatus.collectAsState()
     val lanStatus by manager.lanStatus.collectAsState()
     val isRadioRunning by manager.isRadioRunning.collectAsState()
+    val scanMetrics by manager.scanMetrics.collectAsState()
     val callState by manager.callState.collectAsState()
+    val callTelemetry by manager.callTelemetry.collectAsState()
+    val audioLevel by manager.audioLevel.collectAsState()
     val localFrame by manager.localVideoFrame.collectAsState()
     val remoteFrame by manager.remoteVideoFrame.collectAsState()
     val updateInfo by manager.updateInfo.collectAsState()
@@ -228,11 +231,18 @@ fun MeshAppRoot(
                         stats = stats,
                         pulses = pulses,
                         logs = logs,
-                        lang = settings.lang
+                        isScanning = scanMetrics.isBurstScanning || (isRadioRunning && peers.isEmpty()),
+                        lang = settings.lang,
+                        onOpenPeerChat = { peerId ->
+                            activeChatId = peerId
+                            tab = 0
+                        }
                     )
                     2 -> CallsScreen(manager = manager, peers = peers, calls = calls, lang = settings.lang)
                     3 -> NetworkScreen(
                         manager = manager,
+                        peers = peers,
+                        scanMetrics = scanMetrics,
                         isRadioRunning = isRadioRunning,
                         nearbyStatus = nearbyStatus,
                         lanStatus = lanStatus,
@@ -248,8 +258,11 @@ fun MeshAppRoot(
             CallOverlay(
                 manager = manager,
                 state = callState,
+                telemetry = callTelemetry,
+                audioLevel = audioLevel,
                 localFrame = localFrame,
-                remoteFrame = remoteFrame
+                remoteFrame = remoteFrame,
+                lang = settings.lang
             )
         }
 

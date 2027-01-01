@@ -22,15 +22,20 @@ import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Ultra-fast WiFi LAN / Mobile Hotspot Mesh Transport:
- *  - Fixed TCP port 45455 (fallback ephemeral only if occupied)
- *  - WiFi MulticastLock (prevents Vivo/Xiaomi/Samsung dropping broadcast packets)
- *  - UDP Broadcast Auto-Beacon every 2s (port 45456) -> discovers peers in <1s even when mDNS fails!
- *  - Hotspot DHCP Gateway Auto-Probe (192.168.43.1, 192.168.137.1, 192.168.225.1, etc.)
- *  - NsdManager mDNS as secondary discovery layer
+ * Ultra-fast WiFi LAN / Mobile Hotspot Mesh Transport (v1.2.0):
+ *  - Fixed TCP port 45455 + WiFi MulticastLock + UDP broadcast beacon (45456)
+ *  - Live socket liveness check before rejecting duplicate remoteIp
+ *  - Offloaded UDP beacon reply & connectManual onto Dispatchers.IO
+ *  - 1.5s per-IP beacon cooldown to prevent connection storms
+ *  - 400ms NSD discovery restart delay in forceRescan()
+ *  - keepAlive = true & tcpNoDelay = true
+ *  - Prioritized write lane: 20ms audio frames jump ahead of conflated video frames!
  */
 class LanTransport(
     private val context: Context,
@@ -47,6 +52,7 @@ class LanTransport(
     private var multicastLock: WifiManager.MulticastLock? = null
     private val sockets = ConcurrentHashMap<String, PeerSocket>()
     private val connectingKeys = ConcurrentHashMap.newKeySet<String>()
+    private val lastBeaconByIp = ConcurrentHashMap<String, Long>()
     private var serverSocket: ServerSocket? = null
     private var udpSocket: DatagramSocket? = null
     private var registrationListener: NsdManager.RegistrationListener? = null
@@ -58,15 +64,71 @@ class LanTransport(
     @Volatile var localPort = PORT
         private set
 
+    /**
+     * Prioritized socket writer:
+     *  - High-priority queue for control/chat/20ms audio frames
+     *  - Conflated single-slot for video frames (drops stale video instead of stalling audio!)
+     */
     private class PeerSocket(val socket: Socket, val out: DataOutputStream) {
-        @Synchronized
-        fun writeFrame(data: ByteArray): Boolean = try {
-            out.writeInt(data.size)
-            out.write(data)
-            out.flush()
-            true
-        } catch (_: Exception) {
-            false
+        val alive = AtomicBoolean(true)
+        private val highQueue = ArrayBlockingQueue<ByteArray>(64)
+        private val pendingVideo = AtomicReference<ByteArray?>(null)
+        private val wakeLock = Object()
+
+        private val writerThread = Thread({
+            while (alive.get() && !socket.isClosed) {
+                var frame = highQueue.poll()
+                if (frame == null) {
+                    frame = pendingVideo.getAndSet(null)
+                }
+                if (frame == null) {
+                    synchronized(wakeLock) {
+                        if (highQueue.isEmpty() && pendingVideo.get() == null && alive.get()) {
+                            try { wakeLock.wait(250) } catch (_: InterruptedException) { break }
+                        }
+                    }
+                    continue
+                }
+                try {
+                    out.writeInt(frame.size)
+                    out.write(frame)
+                    out.flush()
+                } catch (_: Exception) {
+                    alive.set(false)
+                    break
+                }
+            }
+        }, "MeshLanWriter").apply {
+            isDaemon = true
+            start()
+        }
+
+        fun isHealthy(): Boolean =
+            alive.get() && !socket.isClosed && socket.isConnected && !socket.isInputShutdown
+
+        fun enqueueHighPriority(data: ByteArray): Boolean {
+            if (!isHealthy()) return false
+            if (!highQueue.offer(data)) {
+                highQueue.poll()
+                highQueue.offer(data)
+            }
+            synchronized(wakeLock) { wakeLock.notify() }
+            return true
+        }
+
+        fun enqueueVideoFrame(data: ByteArray): Boolean {
+            if (!isHealthy()) return false
+            // Overwrite older unsent video frame — never blocks audio!
+            pendingVideo.set(data)
+            synchronized(wakeLock) { wakeLock.notify() }
+            return true
+        }
+
+        fun close() {
+            alive.set(false)
+            synchronized(wakeLock) { wakeLock.notifyAll() }
+            try { writerThread.interrupt() } catch (_: Exception) {}
+            try { socket.close() } catch (_: Exception) {}
         }
     }
 
@@ -81,7 +143,6 @@ class LanTransport(
 
         scope.launch(Dispatchers.IO) {
             try {
-                // Prefer fixed port 45455 so hotspot/WiFi peers can dial instantly!
                 val ss = try {
                     ServerSocket().apply {
                         reuseAddress = true
@@ -125,7 +186,10 @@ class LanTransport(
             discoveryListener?.let { nsdManager?.stopServiceDiscovery(it) }
         } catch (_: Exception) {
         }
-        startDiscovery()
+        scope.launch(Dispatchers.IO) {
+            delay(400L)
+            if (isRunning) startDiscovery()
+        }
     }
 
     fun stop() {
@@ -142,11 +206,10 @@ class LanTransport(
         udpSocket = null
         try { serverSocket?.close() } catch (_: Exception) {}
         serverSocket = null
-        sockets.values.forEach {
-            try { it.socket.close() } catch (_: Exception) {}
-        }
+        sockets.values.forEach { it.close() }
         sockets.clear()
         connectingKeys.clear()
+        lastBeaconByIp.clear()
         onStatusChange("Stopped")
     }
 
@@ -156,34 +219,42 @@ class LanTransport(
         if (host == myIp && port == localPort) return
         if (host == "127.0.0.1" || host == "localhost") return
 
+        // Check whether existing socket to same IP is truly alive
+        val existingEntry = sockets.entries.firstOrNull { it.key.startsWith("$host:") }
+        if (existingEntry != null) {
+            if (existingEntry.value.isHealthy()) return
+            sockets.remove(existingEntry.key)
+            existingEntry.value.close()
+        }
+
         val key = "$host:$port"
-        // Avoid duplicate connections to same remote IP regardless of ephemeral port
-        if (sockets.keys.any { it.startsWith("$host:") } || !connectingKeys.add(key)) return
+        if (!connectingKeys.add(key)) return
 
         scope.launch(Dispatchers.IO) {
             try {
                 val sock = Socket()
                 sock.connect(InetSocketAddress(host, port), 1400)
                 sock.tcpNoDelay = true
+                sock.keepAlive = true
                 handleSocket(sock, forcedKey = key)
             } catch (_: Exception) {
-                // Silent probe miss
             } finally {
                 connectingKeys.remove(key)
             }
         }
     }
 
-    fun sendBytes(addressKey: String, bytes: ByteArray): Boolean {
+    fun sendBytes(addressKey: String, bytes: ByteArray, isVideoFrame: Boolean = false): Boolean {
         val ps = sockets[addressKey] ?: return false
-        return ps.writeFrame(bytes)
+        return if (isVideoFrame) ps.enqueueVideoFrame(bytes) else ps.enqueueHighPriority(bytes)
     }
 
-    fun broadcastBytes(bytes: ByteArray, excludeKey: String? = null): Boolean {
+    fun broadcastBytes(bytes: ByteArray, excludeKey: String? = null, isVideoFrame: Boolean = false): Boolean {
         var sent = false
         for ((k, ps) in sockets) {
             if (k == excludeKey) continue
-            if (ps.writeFrame(bytes)) sent = true
+            val ok = if (isVideoFrame) ps.enqueueVideoFrame(bytes) else ps.enqueueHighPriority(bytes)
+            if (ok) sent = true
         }
         return sent
     }
@@ -210,21 +281,27 @@ class LanTransport(
                     if (peerId.isEmpty() || peerId == localNodeId) continue
                     val peerPort = json.optInt("port", PORT)
                     val senderIp = pkt.address?.hostAddress ?: continue
-                    if (senderIp != getLocalIpAddress()) {
-                        // Reply back directly with our beacon for instant 2-way discovery!
+                    if (senderIp == getLocalIpAddress()) continue
+
+                    // 1.5s per-IP cooldown to prevent connection storms
+                    val now = System.currentTimeMillis()
+                    val last = lastBeaconByIp[senderIp] ?: 0L
+                    if (now - last < BEACON_COOLDOWN_MS) continue
+                    lastBeaconByIp[senderIp] = now
+
+                    // Dispatch reply & dial asynchronously so UDP receive loop never stalls
+                    scope.launch(Dispatchers.IO) {
                         sendUdpDirect(senderIp)
                         connectManual(senderIp, peerPort)
                     }
                 }
             } catch (_: Exception) {
-                // UDP port closed on stop
             }
         }
     }
 
     private fun startUdpBeaconSender() {
         scope.launch(Dispatchers.IO) {
-            // Immediate fast burst on startup, then steady 2s beacon
             sendUdpBeaconBurst()
             var tick = 0
             while (isRunning) {
@@ -260,7 +337,6 @@ class LanTransport(
         val data = buildBeaconBytes()
         val targets = linkedSetOf("255.255.255.255")
 
-        // Add every interface's broadcast address (works reliably on Android Hotspot!)
         try {
             val ifaces = NetworkInterface.getNetworkInterfaces()
             while (ifaces.hasMoreElements()) {
@@ -273,7 +349,6 @@ class LanTransport(
         } catch (_: Exception) {
         }
 
-        // Common Android hotspot & router subnet broadcasts
         targets.addAll(
             listOf(
                 "192.168.43.255", "192.168.43.1",
@@ -298,46 +373,49 @@ class LanTransport(
         val candidates = linkedSetOf(
             "192.168.43.1", "192.168.137.1", "192.168.225.1", "192.168.49.1"
         )
-        // Also extract current DHCP gateway IP from WifiManager!
         try {
             @Suppress("DEPRECATION")
             val dhcp = wifiManager?.dhcpInfo
             if (dhcp != null && dhcp.gateway != 0) {
                 val g = dhcp.gateway
-                val gwIp = "${g and 0xFF}.${g shr 8 and 0xFF}.${g shr 16 and 0xFF}.${g shr 24 and 0xFF}"
-                candidates.add(gwIp)
+                candidates.add("${g and 0xFF}.${g shr 8 and 0xFF}.${g shr 16 and 0xFF}.${g shr 24 and 0xFF}")
             }
         } catch (_: Exception) {
         }
-
-        // Derive own /24 subnet gateway (.1)
         getLocalIpAddress()?.let { myIp ->
             val parts = myIp.split(".")
             if (parts.size == 4) {
                 candidates.add("${parts[0]}.${parts[1]}.${parts[2]}.1")
             }
         }
-
-        for (ip in candidates) {
-            connectManual(ip, PORT)
-        }
+        for (ip in candidates) connectManual(ip, PORT)
     }
 
     private fun handleSocket(socket: Socket, forcedKey: String? = null) {
         val remoteIp = socket.inetAddress?.hostAddress ?: return
-        // Prevent duplicate bidirectional sockets to same IP
-        if (sockets.keys.any { it.startsWith("$remoteIp:") }) {
-            try { socket.close() } catch (_: Exception) {}
-            return
-        }
-        val key = forcedKey ?: "$remoteIp:${socket.port}"
 
+        // Verify liveness before rejecting duplicate remoteIp!
+        val existing = sockets.entries.firstOrNull { it.key.startsWith("$remoteIp:") }
+        if (existing != null) {
+            if (existing.value.isHealthy()) {
+                try { socket.close() } catch (_: Exception) {}
+                return
+            } else {
+                sockets.remove(existing.key)
+                existing.value.close()
+            }
+        }
+
+        val key = forcedKey ?: "$remoteIp:${socket.port}"
         scope.launch(Dispatchers.IO) {
+            val peerSock: PeerSocket
             try {
                 socket.tcpNoDelay = true
+                socket.keepAlive = true
                 val input = DataInputStream(BufferedInputStream(socket.getInputStream()))
                 val output = DataOutputStream(BufferedOutputStream(socket.getOutputStream()))
-                sockets[key] = PeerSocket(socket, output)
+                peerSock = PeerSocket(socket, output)
+                sockets[key] = peerSock
                 onPeerConnected(key)
 
                 while (isRunning && !socket.isClosed) {
@@ -349,8 +427,7 @@ class LanTransport(
                 }
             } catch (_: Exception) {
             } finally {
-                sockets.remove(key)
-                try { socket.close() } catch (_: Exception) {}
+                sockets.remove(key)?.close()
                 onPeerDisconnected(key)
             }
         }
@@ -430,6 +507,7 @@ class LanTransport(
         const val SERVICE_TYPE = "_meshlink._tcp."
         const val PORT = 45455
         const val UDP_PORT = 45456
+        const val BEACON_COOLDOWN_MS = 1500L
         const val MAX_FRAME_BYTES = 16 * 1024 * 1024
 
         fun getLocalIpAddress(): String? {

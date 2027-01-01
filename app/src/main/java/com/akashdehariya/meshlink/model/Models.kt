@@ -28,6 +28,22 @@ enum class TransportType(val label: String) {
     RELAY("Mesh Relay")
 }
 
+enum class VideoQualityPreset(
+    val labelEn: String,
+    val labelHi: String,
+    val minIntervalMs: Long,
+    val jpegQuality: Int,
+    val targetWidth: Int,
+    val targetHeight: Int
+) {
+    AUTO("Auto Smart", "ऑटो स्मार्ट", 66L, 52, 320, 240),
+    LOW_LATENCY("Ultra Low-Lag", "लो-लैग", 100L, 38, 240, 180),
+    BALANCED("Balanced", "बैलेंस्ड", 66L, 50, 320, 240),
+    HD("HD Clear", "HD क्लियर", 66L, 62, 480, 360);
+
+    fun label(hi: Boolean): String = if (hi) labelHi else labelEn
+}
+
 data class MeshPeer(
     val nodeId: String,
     val name: String,
@@ -39,7 +55,12 @@ data class MeshPeer(
     val lanAddress: String? = null,
     val hops: Int = 1,
     val lastSeenMs: Long = System.currentTimeMillis(),
-    val relayEnabled: Boolean = true
+    val relayEnabled: Boolean = true,
+    val rssiDbm: Int = -62,
+    val signalBars: Int = 3,
+    val latencyMs: Long? = null,
+    val batteryPct: Int? = null,
+    val route: List<String> = emptyList()
 )
 
 data class MeshPacket(
@@ -87,7 +108,7 @@ data class MeshPacket(
                 id = obj.getString("id"),
                 from = obj.getString("from"),
                 fromName = obj.optString("fromName", obj.getString("from")),
-                fromColor = obj.optString("fromColor", "#00E5A0"),
+                fromColor = obj.optString("fromColor", "#10B981"),
                 to = obj.optString("to", "*"),
                 kind = obj.getString("kind"),
                 ttl = obj.optInt("ttl", 6),
@@ -133,7 +154,11 @@ data class CallRecord(
     val outgoing: Boolean,
     val durationSec: Int,
     val route: String,
-    val ts: Long
+    val ts: Long,
+    val avgRttMs: Long = 0L,
+    val lossPct: Float = 0f,
+    val avgFps: Int = 0,
+    val healthGrade: String = "A"
 )
 
 data class AppSettings(
@@ -146,7 +171,15 @@ data class AppSettings(
     val lowBitrateVideo: Boolean = false,
     val maxTtl: Int = 6,
     val nearbyEnabled: Boolean = true,
-    val lanEnabled: Boolean = true
+    val lanEnabled: Boolean = true,
+    val defaultQuality: VideoQualityPreset = VideoQualityPreset.AUTO,
+    val maxBitrateKbps: Int = 450,
+    val echoCancellation: Boolean = true,
+    val noiseSuppression: Boolean = true,
+    val maintainFramerate: Boolean = true,
+    val fastBurstScan: Boolean = true,
+    val dedupWindowSec: Int = 30,
+    val staleTimeoutSec: Int = 90
 )
 
 enum class CallPhase { IDLE, OUTGOING, RINGING, CONNECTED }
@@ -155,7 +188,7 @@ data class CallUiState(
     val phase: CallPhase = CallPhase.IDLE,
     val peerId: String = "",
     val peerName: String = "",
-    val peerColor: String = "#00E5A0",
+    val peerColor: String = "#10B981",
     val isVideo: Boolean = false,
     val outgoing: Boolean = false,
     val muted: Boolean = false,
@@ -164,7 +197,32 @@ data class CallUiState(
     val frontCamera: Boolean = true,
     val routeLabel: String = "Direct Mesh",
     val connectedAtMs: Long = 0L,
-    val callId: String = ""
+    val callId: String = "",
+    val qualityPreset: VideoQualityPreset = VideoQualityPreset.AUTO,
+    val isLoopback: Boolean = false,
+    val recoveryActive: Boolean = false
+)
+
+data class CallTelemetry(
+    val rttMs: Long = 0L,
+    val jitterMs: Long = 0L,
+    val packetLossPct: Float = 0f,
+    val fps: Int = 0,
+    val bitrateKbps: Int = 0,
+    val framesDropped: Int = 0,
+    val healthScore: Int = 100,
+    val healthGrade: String = "A",
+    val recoveryActive: Boolean = false,
+    val activeQuality: VideoQualityPreset = VideoQualityPreset.BALANCED
+)
+
+data class ScanMetrics(
+    val isBurstScanning: Boolean = false,
+    val burstProgress: Float = 0f,
+    val nodesFound: Int = 0,
+    val duplicatesBlocked: Int = 0,
+    val adaptiveIntervalMs: Long = 2000L,
+    val lastScanMs: Long = 0L
 )
 
 data class MeshStats(

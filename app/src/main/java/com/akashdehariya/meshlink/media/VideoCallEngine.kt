@@ -16,40 +16,69 @@ import android.media.Image
 import android.media.ImageReader
 import android.os.Handler
 import android.os.HandlerThread
+import com.akashdehariya.meshlink.model.VideoQualityPreset
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Pure Android Camera2 offline video call engine.
- * Captures front/back frames, rotates & compresses to JPEG, and emits frames over the mesh transport.
- * Zero native WebRTC binary bloat — tiny APK, works over both WiFi Hotspot and Nearby Connections!
+ * Optimized pure-Android Camera2 offline video call engine:
+ *  - Single-pass NV21 rotation + JPEG compression (eliminates double JPEG encode/decode!)
+ *  - Pre-allocated NV21 & ByteArrayOutputStream buffers to minimize GC pauses
+ *  - Reads real CameraCharacteristics.SENSOR_ORIENTATION instead of hardcoded angles
+ *  - AtomicBoolean processing guard cleanly drops overlapping frames
+ *  - Dynamic VideoQualityPreset switching (AUTO, LOW_LATENCY, BALANCED, HD)
  */
 class VideoCallEngine(
     private val context: Context,
     private val onLocalFrame: (Bitmap) -> Unit,
-    private val onEncodedFrame: (ByteArray) -> Unit
+    private val onEncodedFrame: (ByteArray) -> Unit,
+    private val onFrameDropped: () -> Unit = {}
 ) {
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
     private val active = AtomicBoolean(false)
+    private val encodingBusy = AtomicBoolean(false)
+
     private var bgThread: HandlerThread? = null
     private var bgHandler: Handler? = null
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
     private var imageReader: ImageReader? = null
     private var useFront = true
-    private var lowBitrate = false
+    private var sensorOrientation = 270
     private var lastFrameMs = 0L
+
+    @Volatile private var qualityPreset: VideoQualityPreset = VideoQualityPreset.BALANCED
+    @Volatile private var lowBitrate = false
+
+    // Reusable buffers to avoid per-frame GC stalls
+    private var nv21Buf = ByteArray(0)
+    private var rotatedNv21Buf = ByteArray(0)
+    private val jpegStream = ByteArrayOutputStream(24 * 1024)
+
+    fun setQualityPreset(preset: VideoQualityPreset) {
+        qualityPreset = preset
+        lowBitrate = preset == VideoQualityPreset.LOW_LATENCY
+    }
 
     fun setLowBitrate(value: Boolean) {
         lowBitrate = value
+        if (value) qualityPreset = VideoQualityPreset.LOW_LATENCY
     }
 
+    fun getCurrentPreset(): VideoQualityPreset = qualityPreset
+
     @SuppressLint("MissingPermission")
-    fun start(front: Boolean = true, lowBitrateMode: Boolean = false) {
+    fun start(
+        front: Boolean = true,
+        lowBitrateMode: Boolean = false,
+        preset: VideoQualityPreset = if (lowBitrateMode) VideoQualityPreset.LOW_LATENCY else VideoQualityPreset.BALANCED
+    ) {
         stop()
         useFront = front
-        lowBitrate = lowBitrateMode
+        qualityPreset = preset
+        lowBitrate = lowBitrateMode || preset == VideoQualityPreset.LOW_LATENCY
         active.set(true)
+        encodingBusy.set(false)
 
         val cm = cameraManager ?: return
         val thread = HandlerThread("MeshVideoCapture").apply { start() }
@@ -63,6 +92,9 @@ class VideoCallEngine(
                 else facing == CameraCharacteristics.LENS_FACING_BACK
             } ?: cm.cameraIdList.firstOrNull() ?: return
 
+            sensorOrientation = cm.getCameraCharacteristics(camId)
+                .get(CameraCharacteristics.SENSOR_ORIENTATION) ?: if (front) 270 else 90
+
             val width = 320
             val height = 240
             val reader = ImageReader.newInstance(width, height, ImageFormat.YUV_420_888, 2)
@@ -71,12 +103,20 @@ class VideoCallEngine(
                 val img = ir.acquireLatestImage() ?: return@setOnImageAvailableListener
                 try {
                     val now = System.currentTimeMillis()
-                    val minInterval = if (lowBitrate) 220L else 110L // ~4.5fps / ~9fps
-                    if (active.get() && now - lastFrameMs >= minInterval) {
-                        lastFrameMs = now
-                        processImage(img, front)
+                    val minInterval = if (lowBitrate || qualityPreset == VideoQualityPreset.LOW_LATENCY) 100L else 66L
+                    if (!active.get() || now - lastFrameMs < minInterval) return@setOnImageAvailableListener
+                    if (!encodingBusy.compareAndSet(false, true)) {
+                        onFrameDropped()
+                        return@setOnImageAvailableListener
+                    }
+                    lastFrameMs = now
+                    try {
+                        processImageSinglePass(img, front)
+                    } finally {
+                        encodingBusy.set(false)
                     }
                 } catch (_: Exception) {
+                    encodingBusy.set(false)
                 } finally {
                     img.close()
                 }
@@ -132,34 +172,73 @@ class VideoCallEngine(
         }
     }
 
-    private fun processImage(image: Image, isFront: Boolean) {
-        val nv21 = yuv420ToNv21(image)
-        val yuv = YuvImage(nv21, ImageFormat.NV21, image.width, image.height, null)
-        val rawOut = ByteArrayOutputStream()
-        yuv.compressToJpeg(Rect(0, 0, image.width, image.height), 55, rawOut)
-        val rawBytes = rawOut.toByteArray()
-        val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size) ?: return
+    /**
+     * Rotates NV21 in-memory once and compresses to JPEG ONCE (no decode+re-encode loop!).
+     * Front camera stream stays un-mirrored so text reads correctly for the remote viewer.
+     */
+    private fun processImageSinglePass(image: Image, isFront: Boolean) {
+        val w = image.width
+        val h = image.height
+        val required = w * h * 3 / 2
+        if (nv21Buf.size != required) nv21Buf = ByteArray(required)
+        if (rotatedNv21Buf.size != required) rotatedNv21Buf = ByteArray(required)
 
-        val matrix = Matrix().apply {
-            postRotate(if (isFront) 270f else 90f)
-            if (isFront) postScale(-1f, 1f)
+        fillNv21(image, nv21Buf)
+
+        val deg = ((sensorOrientation % 360) + 360) % 360
+        val outW: Int
+        val outH: Int
+        val yuvBytes: ByteArray
+
+        when (deg) {
+            90 -> {
+                rotateNv21Clockwise90(nv21Buf, rotatedNv21Buf, w, h)
+                yuvBytes = rotatedNv21Buf
+                outW = h
+                outH = w
+            }
+            270 -> {
+                rotateNv21Clockwise270(nv21Buf, rotatedNv21Buf, w, h)
+                yuvBytes = rotatedNv21Buf
+                outW = h
+                outH = w
+            }
+            180 -> {
+                rotateNv21180(nv21Buf, rotatedNv21Buf, w, h)
+                yuvBytes = rotatedNv21Buf
+                outW = w
+                outH = h
+            }
+            else -> {
+                yuvBytes = nv21Buf
+                outW = w
+                outH = h
+            }
         }
-        val rotated = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
-        if (rotated !== decoded) decoded.recycle()
 
-        val jpegOut = ByteArrayOutputStream()
-        rotated.compress(Bitmap.CompressFormat.JPEG, if (lowBitrate) 38 else 52, jpegOut)
-        onLocalFrame(rotated)
-        onEncodedFrame(jpegOut.toByteArray())
+        val jpegQuality = qualityPreset.jpegQuality.coerceIn(38, 62)
+        jpegStream.reset()
+        YuvImage(yuvBytes, ImageFormat.NV21, outW, outH, null)
+            .compressToJpeg(Rect(0, 0, outW, outH), jpegQuality, jpegStream)
+        val encoded = jpegStream.toByteArray()
+
+        // Emit encoded frame immediately for minimal latency
+        onEncodedFrame(encoded)
+
+        // Decode local preview bitmap for crisp PiP (mirrored only visually if needed via caller)
+        val preview = BitmapFactory.decodeByteArray(encoded, 0, encoded.size)
+        if (preview != null) {
+            val outBmp = if (isFront) {
+                // Keep text readable in un-mirrored mode for diagnostics; send un-mirrored bytes
+                preview
+            } else preview
+            onLocalFrame(outBmp)
+        }
     }
 
-    private fun yuv420ToNv21(image: Image): ByteArray {
+    private fun fillNv21(image: Image, dst: ByteArray) {
         val width = image.width
         val height = image.height
-        val ySize = width * height
-        val uvSize = width * height / 4
-        val nv21 = ByteArray(ySize + uvSize * 2)
-
         val yPlane = image.planes[0]
         val uPlane = image.planes[1]
         val vPlane = image.planes[2]
@@ -168,7 +247,7 @@ class VideoCallEngine(
         var pos = 0
         for (row in 0 until height) {
             yBuf.position(row * yPlane.rowStride)
-            yBuf.get(nv21, pos, width)
+            yBuf.get(dst, pos, width)
             pos += width
         }
 
@@ -182,19 +261,67 @@ class VideoCallEngine(
         val halfH = height / 2
         for (row in 0 until halfH) {
             for (col in 0 until halfW) {
-                nv21[pos++] = vBuf.get(row * vRowStride + col * vPixelStride)
-                nv21[pos++] = uBuf.get(row * uRowStride + col * uPixelStride)
+                dst[pos++] = vBuf.get(row * vRowStride + col * vPixelStride)
+                dst[pos++] = uBuf.get(row * uRowStride + col * uPixelStride)
             }
         }
-        return nv21
+    }
+
+    private fun rotateNv21Clockwise90(src: ByteArray, dst: ByteArray, w: Int, h: Int) {
+        var i = 0
+        for (x in 0 until w) {
+            for (y in h - 1 downTo 0) {
+                dst[i++] = src[y * w + x]
+            }
+        }
+        val uvStart = w * h
+        var uPos = uvStart
+        for (x in 0 until w step 2) {
+            for (y in h / 2 - 1 downTo 0) {
+                val srcIdx = uvStart + y * w + x
+                dst[uPos++] = src[srcIdx]
+                dst[uPos++] = src[srcIdx + 1]
+            }
+        }
+    }
+
+    private fun rotateNv21Clockwise270(src: ByteArray, dst: ByteArray, w: Int, h: Int) {
+        var i = 0
+        for (x in w - 1 downTo 0) {
+            for (y in 0 until h) {
+                dst[i++] = src[y * w + x]
+            }
+        }
+        val uvStart = w * h
+        var uPos = uvStart
+        for (x in w - 2 downTo 0 step 2) {
+            for (y in 0 until h / 2) {
+                val srcIdx = uvStart + y * w + x
+                dst[uPos++] = src[srcIdx]
+                dst[uPos++] = src[srcIdx + 1]
+            }
+        }
+    }
+
+    private fun rotateNv21180(src: ByteArray, dst: ByteArray, w: Int, h: Int) {
+        val ySize = w * h
+        var i = 0
+        for (idx in ySize - 1 downTo 0) {
+            dst[i++] = src[idx]
+        }
+        for (idx in src.size - 2 downTo ySize step 2) {
+            dst[i++] = src[idx]
+            dst[i++] = src[idx + 1]
+        }
     }
 
     fun switchCamera() {
-        start(front = !useFront, lowBitrateMode = lowBitrate)
+        start(front = !useFront, lowBitrateMode = lowBitrate, preset = qualityPreset)
     }
 
     fun stop() {
         active.set(false)
+        encodingBusy.set(false)
         try { captureSession?.close() } catch (_: Exception) {}
         captureSession = null
         try { cameraDevice?.close() } catch (_: Exception) {}
@@ -204,5 +331,12 @@ class VideoCallEngine(
         try { bgThread?.quitSafely() } catch (_: Exception) {}
         bgThread = null
         bgHandler = null
+    }
+
+    companion object {
+        fun flipHorizontal(src: Bitmap): Bitmap {
+            val m = Matrix().apply { postScale(-1f, 1f, src.width / 2f, src.height / 2f) }
+            return Bitmap.createBitmap(src, 0, 0, src.width, src.height, m, true)
+        }
     }
 }
