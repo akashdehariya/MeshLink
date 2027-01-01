@@ -217,27 +217,29 @@ class LanTransport(
         const val PORT = 45455
         const val MAX_FRAME_BYTES = 16 * 1024 * 1024
 
-        fun getLocalIpAddress(): String? = try {
-            val ifaces = NetworkInterface.getNetworkInterfaces()
-            var fallback: String? = null
-            while (ifaces.hasMoreElements()) {
-                val iface = ifaces.nextElement()
-                if (!iface.isUp || iface.isLoopback) continue
-                val addrs = iface.inetAddresses
-                while (addrs.hasMoreElements()) {
-                    val addr = addrs.nextElement()
-                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
-                        val ip = addr.hostAddress ?: continue
-                        if (iface.name.contains("wlan", true) || iface.name.contains("ap", true)) {
-                            return ip
+        fun getLocalIpAddress(): String? {
+            return try {
+                val ifaces = NetworkInterface.getNetworkInterfaces()
+                var fallback: String? = null
+                while (ifaces.hasMoreElements()) {
+                    val iface = ifaces.nextElement()
+                    if (!iface.isUp || iface.isLoopback) continue
+                    val addrs = iface.inetAddresses
+                    while (addrs.hasMoreElements()) {
+                        val addr = addrs.nextElement()
+                        if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                            val ip = addr.hostAddress ?: continue
+                            if (iface.name.contains("wlan", true) || iface.name.contains("ap", true)) {
+                                return ip
+                            }
+                            if (fallback == null) fallback = ip
                         }
-                        if (fallback == null) fallback = ip
                     }
                 }
+                fallback
+            } catch (_: Exception) {
+                null
             }
-            fallback
-        } catch (_: Exception) {
-            null
         }
     }
 }
